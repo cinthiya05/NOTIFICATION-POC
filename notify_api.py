@@ -1,7 +1,8 @@
-from flask import Flask, request, jsonify,abort
+from flask import Flask, request, jsonify,abort, send_file
 from twilio.rest import Client
 from dotenv import load_dotenv
 import os
+import io
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -12,7 +13,10 @@ from openai import OpenAI
 import requests
 import mysql.connector
 from mysql.connector import Error
-
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
 # ------------------ Setup ------------------
 app = Flask(__name__)
 CORS(app)
@@ -105,7 +109,50 @@ def get_db_connection():
     except Error as e:
         print(f"Error connecting to MySQL: {e}")
         return None
-    
+@app.route("/sos-media-evidence", methods=["GET"])
+def get_all_sos_evidence():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # Step 1: Fetch all SOS events (user details included here)
+        cursor.execute("""
+            SELECT *
+            FROM sos_events
+            ORDER BY timestamp DESC
+        """)
+        all_sos = cursor.fetchall()
+
+        # Step 2: Attach media + notifications
+        for sos in all_sos:
+            # Media
+            cursor.execute("""
+                SELECT id, media_type, media_data
+                FROM sos_media
+                WHERE sos_id = %s
+            """, (sos["id"],))
+            sos["media"] = cursor.fetchall()
+
+            # Notifications
+            cursor.execute("""
+                SELECT id,  sms_status, whatsapp_status, email_status
+                FROM notifications
+                WHERE sos_id = %s
+                ORDER BY id DESC
+            """, (sos["id"],))
+            sos["notifications"] = cursor.fetchall()
+
+        conn.close()
+
+        return jsonify({
+            "status": "success",
+            "total": len(all_sos),
+            "data": all_sos
+        }), 200
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 @app.route("/sos", methods=["GET"])
 def get_all_sos():
     try:
@@ -129,6 +176,74 @@ def get_all_sos():
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+@app.route("/sos/<int:sos_id>", methods=["GET"])
+def get_sos(sos_id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # Get SOS event
+        cursor.execute("SELECT * FROM sos_events WHERE id = %s", (sos_id,))
+        event = cursor.fetchone()
+
+        if not event:
+            return jsonify({"error": "SOS not found"}), 404
+
+        # Get related media
+        cursor.execute(
+            "SELECT id, media_type, media_data FROM sos_media WHERE sos_id = %s",
+            (sos_id,)
+        )
+        media = cursor.fetchall()
+
+        # Get related notifications
+        cursor.execute(
+            """
+            SELECT id, notification_sent_at, notification_url, email_status,
+                   sms_sid, sms_status, whatsapp_sid, whatsapp_status
+            FROM notifications
+            WHERE sos_id = %s
+            """,
+            (sos_id,)
+        )
+        notifications = cursor.fetchall()
+
+        conn.close()
+
+        # Combine everything
+        event["media"] = media
+        event["notifications"] = notifications
+
+        return jsonify({
+            "status": "success",
+            "data": event
+        }), 200
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/sos/<int:sos_id>", methods=["DELETE"])
+def delete_sos(sos_id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Delete in order: child tables first
+        cursor.execute("DELETE FROM sos_media WHERE sos_id = %s", (sos_id,))
+        cursor.execute("DELETE FROM notifications WHERE sos_id = %s", (sos_id,))
+        cursor.execute("DELETE FROM sos_events WHERE id = %s", (sos_id,))
+
+        conn.commit()
+        conn.close()
+
+        return jsonify({
+            "status": "success",
+            "message": f"Deleted all records for sos_id {sos_id}"
+        }), 200
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 # POST /notifications - add a new notification
 @app.route("/sos", methods=["POST"])
@@ -136,13 +251,14 @@ def add_sos():
     data = request.get_json()
     if not data:
         return jsonify({"error": "Missing JSON body"}), 400
-    
+
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
         timestamp = clean_datetime(data.get("timestamp"))
 
+        # Step 1: Insert into sos_events
         cursor.execute("""
             INSERT INTO sos_events (
                 user_id, name, address, contact, email,
@@ -162,13 +278,42 @@ def add_sos():
             data.get("sosType", "SOS-Voice")
         ))
 
+        sos_id = cursor.lastrowid  # get the new sos_event id
+
+        # Step 2: Insert into sos_media if media present
+        if data.get("voice"):
+            cursor.execute("""
+                INSERT INTO sos_media (sos_id, media_type, media_data)
+                VALUES (%s, %s, %s)
+            """, (sos_id, "voice", data["voice"]))
+
+        if data.get("photo"):
+            for photo in data["photo"]:  # iterate array
+                cursor.execute("""
+                    INSERT INTO sos_media (sos_id, media_type, media_data)
+                    VALUES (%s, %s, %s)
+                """, (sos_id, "photo", photo))
+
         conn.commit()
-        new_id = cursor.lastrowid
         conn.close()
 
-        return jsonify({"status": "success", "sos_id": new_id}), 201
+        return jsonify({"status": "success", "sos_id": sos_id}), 201
+
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+@app.route("/sos_media", methods=["GET"])
+def get_sos_media():
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    cursor.execute("SELECT * FROM sos_media")
+    rows = cursor.fetchall()
+
+    cursor.close()
+    conn.close()
+
+    return jsonify(rows)
 
 @app.route("/notifications", methods=["POST"])
 def add_notification():
@@ -512,6 +657,51 @@ def ai_suggestion():
             "police_stations": [f"{name} ({dist:.2f} km)" for name, dist in police_stations],
         }
     })
+@app.route("/ai-report-summary", methods=["POST"])
+def ai_report_summary():
+    try:
+        req_data = request.get_json()
+        records = req_data.get("records", [])
+        
+        if not records:
+            return jsonify({"error": "No report data provided", "summary": ""}), 400
+
+        # Build AI prompt
+        prompt = f"""
+You are a report analyst. Summarize the following SOS incident records. 
+Please provide:
+1. Total number of records
+2. Distribution of SOS types
+3. Frequent users (if any)
+4. Any trends or unusual observations
+Make it concise, structured, and easy to understand.
+
+Here are the records:
+{records}
+"""
+
+        # Call OpenAI
+        response = openai_client.chat.completions.create(
+            model="gpt-4o-mini",   # faster + cheaper
+            messages=[
+                {"role": "system", "content": "You are an expert report analyst."},
+                {"role": "user", "content": prompt}
+            ]
+        )
+
+        # ✅ Access message content correctly
+        summary = response.choices[0].message.content.strip()
+
+        return jsonify({
+            "summary": summary,
+            "record_count": len(records)
+        })
+
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        return jsonify({"error": str(e), "summary": ""}), 500
+
 
 # ------------------ Run ------------------
 if __name__ == "__main__":
