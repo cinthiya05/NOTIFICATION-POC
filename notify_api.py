@@ -535,16 +535,29 @@ def get_notification(notification_id):
 def notify():
     lat = request.args.get("lat")
     lon = request.args.get("lon")
+    name = request.args.get("name")
+    phone_number = request.args.get("phone_number")
 
-    if not lat or not lon:
-        return jsonify({"error": "Missing 'lat' or 'lon' parameters"}), 400
+    if not lat or not lon or not name or not phone_number:
+        return jsonify({"error": "Missing 'lat', 'lon', 'name', or 'phone_number' parameters"}), 400
 
     maps_url = f"https://www.google.com/maps?q={lat},{lon}"
-    message_body = f"🚨 Alert!\nLocation: {maps_url}"
+    message_body = f"""
+🚨 Alert!
+
+User Details:
+Name: {name}
+Phone: {phone_number}
+
+Location:
+Latitude: {lat}
+Longitude: {lon}
+Google Maps: {maps_url}
+"""
 
     result = {}
 
-    # WhatsApp
+    # WhatsApp Notification
     try:
         whatsapp_msg = twilio_client.messages.create(
             from_=twilio_whatsapp_from,
@@ -557,7 +570,7 @@ def notify():
         result["whatsapp_status"] = "failed"
         result["whatsapp_error"] = str(e)
 
-    # SMS
+    # SMS Notification
     try:
         sms_msg = twilio_client.messages.create(
             from_=twilio_sms_from,
@@ -570,18 +583,11 @@ def notify():
         result["sms_status"] = "failed"
         result["sms_error"] = str(e)
 
-    # Email
+    # Email Notification
     try:
         subject = "🚨 AlertBuddy: Location Notification"
-        body = f"""
-🚨 Alert Triggered!
+        body = message_body
 
-The user has shared their location:
-Latitude: {lat}
-Longitude: {lon}
-
-Google Maps Link: {maps_url}
-"""
         msg = MIMEMultipart()
         msg["From"] = email_sender
         msg["To"] = email_receiver
